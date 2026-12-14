@@ -57,6 +57,7 @@ def load_data():
 
 
 def save_data(d):
+    DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = DATA_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
     tmp.replace(DATA_FILE)

@@ -1,0 +1,5 @@
+.env
+data.json
+data.tmp
+__pycache__/
+.fa-profile/

@@ -10,7 +10,7 @@ import os
 import re
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -36,8 +36,8 @@ def load_env():
 load_env()
 TOKEN = (os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN")
          or os.environ.get("API_TOKEN") or "")
-OWNER_ID = os.environ.get("OWNER_ID", "")
 INTERVAL = int(os.environ.get("CHECK_MINUTES", "5")) * 60
+KEEP_DAYS = int(os.environ.get("KEEP_DAYS", "7"))  # сколько дней следить за ссылкой
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Europe/Moscow"))
 DATA_FILE = Path(os.environ.get("DATA_FILE", HERE / "data.json"))
 SEEN_LIMIT = 5000
@@ -53,8 +53,16 @@ atexit.register(fa.close)
 
 def load_data():
     if DATA_FILE.exists():
-        return json.loads(DATA_FILE.read_text(encoding="utf-8"))
-    return {"owner": OWNER_ID or None, "offset": 0, "next_id": 1, "watches": []}
+        d = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+    else:
+        d = {"offset": 0, "next_id": 1, "watches": []}
+    # старый формат: все ссылки принадлежали одному хозяину
+    for w in d["watches"]:
+        w.setdefault("chat", d.get("owner"))
+        w.setdefault("added", time.time())
+    d["watches"] = [w for w in d["watches"] if w.get("chat")]
+    d.pop("owner", None)
+    return d
 
 
 def save_data(d):
@@ -102,41 +110,61 @@ def fetch(w):
     raise SourceError("неизвестный тип ссылки")
 
 
-def check_all(data, notify):
-    """Проверяет все ссылки, шлёт одну сводку с новыми ставками."""
-    new = []      # (watch, bid, first_seen)
-    notes = []    # сообщения об ошибках/завершении
+def days_left(w):
+    return KEEP_DAYS - (time.time() - w["added"]) / 86400
+
+
+def check_all(data, tg, only_chat=None):
+    """Проверяет ссылки и каждому присылает сводку по его ссылкам.
+    only_chat — проверить только ссылки этого чата. -> число новых ставок"""
+    out = {}     # chat -> {"new": [(watch, bid, first_seen)], "notes": [текст]}
+    cache = {}   # одна ссылка у нескольких людей — открываем её один раз
     now = datetime.now(timezone.utc)
     for w in list(data["watches"]):
-        try:
-            bids, _, finished = fetch(w)
-        except SourceError as e:
-            if w.get("error") != str(e):
-                notes.append(f"⚠️ {link(w)}: {html.escape(str(e))}")
-                w["error"] = str(e)
+        if only_chat and w["chat"] != only_chat:
             continue
+        box = out.setdefault(w["chat"], {"new": [], "notes": []})
+        if days_left(w) <= 0:
+            box["notes"].append(f"⏰ {link(w)} — прошло {KEEP_DAYS} дн., больше не слежу.")
+            data["watches"].remove(w)
+            continue
+        if w["url"] not in cache:
+            try:
+                cache[w["url"]] = (fetch(w), w["place"])
+            except SourceError as e:
+                cache[w["url"]] = e
+        res = cache[w["url"]]
+        if isinstance(res, SourceError):
+            if w.get("error") != str(res):
+                box["notes"].append(f"⚠️ {link(w)}: {html.escape(str(res))}")
+                w["error"] = str(res)
+            continue
+        (bids, _, finished), w["place"] = res
         if w.get("error"):
-            notes.append(f"✅ {link(w)}: снова проверяется.")
+            box["notes"].append(f"✅ {link(w)}: снова проверяется.")
             w["error"] = None
         seen_list = w.get("seen", [])
         seen = set(seen_list)
         for b in bids:
             if b.key not in seen:
-                new.append((w, b, now))
+                box["new"].append((w, b, now))
                 seen.add(b.key)
                 seen_list.append(b.key)
         w["seen"] = seen_list[-SEEN_LIMIT:]
         if finished:
             top = max(bids, key=lambda b: _amount(b.amount), default=None)
             res = f"победила ставка {html.escape(top.who)} {html.escape(top.amount)}" if top else "ставок не было"
-            notes.append(f"🏁 {link(w)} — аукцион завершён, {res}. Убрала из списка.")
+            box["notes"].append(f"🏁 {link(w)} — аукцион завершён, {res}. Убрала из списка.")
             data["watches"].remove(w)
     save_data(data)
-    if new:
-        notify(format_digest(new))
-    for n in notes:
-        notify(n)
-    return len(new)
+    total = 0
+    for chat, box in out.items():
+        if box["new"]:
+            tg.send(chat, format_digest(box["new"]))
+            total += len(box["new"])
+        for n in box["notes"]:
+            tg.send(chat, n)
+    return total
 
 
 def _amount(text):
@@ -186,9 +214,10 @@ HELP = (
     "• ссылку на автора YCH — ych.commishes.com/user/ник (все его активные аукционы)\n"
     "• ссылку на работу FA — furaffinity.net/view/…\n"
     "• ссылку на автора FA — furaffinity.net/user/ник (последние {d} работ)\n\n"
-    "Можно несколько ссылок в одном сообщении.\n\n"
+    "Можно несколько ссылок в одном сообщении. Каждую ссылку отслеживаю {k} дней, "
+    "потом перестаю сама. Сводки приходят тому, кто прислал ссылку.\n\n"
     "<b>Команды:</b>\n"
-    "/list — что отслеживается\n"
+    "/list — что отслеживается (твои ссылки)\n"
     "/del 2 — убрать пункт 2\n"
     "/check — проверить прямо сейчас"
 )
@@ -232,39 +261,34 @@ URL_RE = re.compile(r"(?:https?://)?(?:www\.|sfw\.)?(?:ych\.commishes\.com|furaf
 
 
 def handle(tg, data, msg):
-    chat = msg["chat"]["id"]
+    chat = str(msg["chat"]["id"])
     text = (msg.get("text") or "").strip()
-    if data["owner"] is None and text.startswith("/start"):
-        data["owner"] = str(chat)
-        save_data(data)
-    if str(chat) != str(data["owner"]):
-        tg.send(chat, "Это личный бот.")
-        return
     cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
+    mine = [w for w in data["watches"] if w["chat"] == chat]
 
     if cmd in ("/start", "/help"):
-        tg.send(chat, HELP.format(m=INTERVAL // 60, d=6))
+        tg.send(chat, HELP.format(m=INTERVAL // 60, d=6, k=KEEP_DAYS))
     elif cmd == "/list":
-        if not data["watches"]:
+        if not mine:
             tg.send(chat, "Пока ничего не отслеживаю. Пришли ссылку.")
         else:
             rows = []
-            for i, w in enumerate(data["watches"], 1):
+            for i, w in enumerate(mine, 1):
                 err = " ⚠️" if w.get("error") else ""
-                rows.append(f"{i}. {link(w)}{err}")
+                left = max(1, round(days_left(w)))
+                rows.append(f"{i}. {link(w)}{err} · ещё {left} дн.")
             tg.send(chat, "<b>Отслеживаю:</b>\n" + "\n".join(rows))
     elif cmd == "/del":
-        nums = [int(x) for x in re.findall(r"\d+", text)]
-        removed = []
-        for n in sorted(set(nums), reverse=True):
-            if 1 <= n <= len(data["watches"]):
-                removed.append(data["watches"].pop(n - 1))
+        nums = sorted({int(x) for x in re.findall(r"\d+", text)})
+        removed = [mine[n - 1] for n in nums if 1 <= n <= len(mine)]
+        for w in removed:
+            data["watches"].remove(w)
         save_data(data)
         tg.send(chat, ("Убрала: " + ", ".join(link(w) for w in removed)) if removed
                 else "Укажи номер из /list, например: /del 2")
     elif cmd == "/check":
         tg.send(chat, "Проверяю…")
-        if check_all(data, lambda t: tg.send(chat, t)) == 0:
+        if check_all(data, tg, only_chat=chat) == 0:
             tg.send(chat, "Новых ставок нет.")
     else:
         urls = URL_RE.findall(text)
@@ -272,18 +296,18 @@ def handle(tg, data, msg):
             tg.send(chat, "Пришли ссылку на аукцион YCH или работу/автора FA. /help — подсказка.")
             return
         for u in urls:
-            tg.send(chat, add_watch(data, u))
+            tg.send(chat, add_watch(data, u, chat))
 
 
-def add_watch(data, raw_url):
+def add_watch(data, raw_url, chat):
     try:
         kind, url, label = classify(raw_url)
     except SourceError as e:
         return f"❌ {html.escape(raw_url)}\n{html.escape(str(e))}"
-    if any(w["url"] == url for w in data["watches"]):
+    if any(w["url"] == url and w["chat"] == chat for w in data["watches"]):
         return "Эта ссылка уже отслеживается."
     w = {"id": data["next_id"], "kind": kind, "url": url, "label": label, "place": None,
-         "seen": [], "error": None}
+         "seen": [], "error": None, "chat": chat, "added": time.time()}
     try:
         bids, summary, finished = fetch(w)
     except SourceError as e:
@@ -294,7 +318,8 @@ def add_watch(data, raw_url):
     data["watches"].append(w)
     data["next_id"] += 1
     save_data(data)
-    return f"✅ Добавила: {link(w)}\n{html.escape(summary)}"
+    return (f"✅ Добавила: {link(w)}\n{html.escape(summary)}\n"
+            f"Слежу {KEEP_DAYS} дн., до {fmt_time(datetime.now(timezone.utc) + timedelta(days=KEEP_DAYS), full=True)}.")
 
 
 def main():
@@ -317,8 +342,8 @@ def main():
                     handle(tg, data, u["message"])
             save_data(data)
             if time.time() >= next_check:
-                if data["owner"] and data["watches"]:
-                    check_all(data, lambda t: tg.send(data["owner"], t))
+                if data["watches"]:
+                    check_all(data, tg)
                 next_check = time.time() + INTERVAL
         except KeyboardInterrupt:
             break

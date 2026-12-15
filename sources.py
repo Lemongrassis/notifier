@@ -220,13 +220,13 @@ class FA:
         self._ctx = self._pw = None
 
     def _load(self, url):
-        """-> (status, html). Ждёт, пока Cloudflare пропустит, до ~40 сек."""
+        """-> (status, html). Ждёт, пока Cloudflare пропустит, до ~90 сек."""
         page = self._browser().new_page()
         try:
             resp = page.goto(url, wait_until="domcontentloaded", timeout=60000)
             status = resp.status if resp else 0
             html = ""
-            for _ in range(20):
+            for _ in range(45):
                 try:
                     html = page.content()
                 except Exception:  # страница как раз перезагружается после проверки
@@ -235,6 +235,14 @@ class FA:
                     break
                 page.wait_for_timeout(2000)
                 status = 200  # после пройденной проверки сайт отдаёт обычную страницу
+            if _is_challenge(html):  # для разбора: что именно показал Cloudflare
+                shot = Path(self.profile_dir).parent / "fa-challenge.png"
+                try:
+                    page.screenshot(path=str(shot))
+                    print(f"FA: проверка Cloudflare не пройдена ({page.title()!r}), снимок {shot}",
+                          flush=True)
+                except Exception as e:
+                    print("FA: снимок не сохранился:", e, flush=True)
             return status, html
         finally:
             page.close()

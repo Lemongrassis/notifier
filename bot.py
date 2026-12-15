@@ -125,7 +125,8 @@ def check_all(data, tg, only_chat=None):
             continue
         box = out.setdefault(w["chat"], {"new": [], "notes": []})
         if days_left(w) <= 0:
-            box["notes"].append(f"⏰ {link(w)} — прошло {KEEP_DAYS} дн., больше не слежу.")
+            box["notes"].append(card(T_BYE, f"⋆ {link(w)}",
+                                     f"прошло {KEEP_DAYS} дн. — больше не слежу"))
             data["watches"].remove(w)
             continue
         if w["url"] not in cache:
@@ -136,12 +137,12 @@ def check_all(data, tg, only_chat=None):
         res = cache[w["url"]]
         if isinstance(res, SourceError):
             if w.get("error") != str(res):
-                box["notes"].append(f"⚠️ {link(w)}: {html.escape(str(res))}")
+                box["notes"].append(card(T_OOPS, f"⋆ {link(w)}", html.escape(str(res))))
                 w["error"] = str(res)
             continue
         (bids, _, finished), w["place"] = res
         if w.get("error"):
-            box["notes"].append(f"✅ {link(w)}: снова проверяется.")
+            box["notes"].append(f"♡ {link(w)} снова проверяется")
             w["error"] = None
         seen_list = w.get("seen", [])
         seen = set(seen_list)
@@ -153,8 +154,9 @@ def check_all(data, tg, only_chat=None):
         w["seen"] = seen_list[-SEEN_LIMIT:]
         if finished:
             top = max(bids, key=lambda b: _amount(b.amount), default=None)
-            res = f"победила ставка {html.escape(top.who)} {html.escape(top.amount)}" if top else "ставок не было"
-            box["notes"].append(f"🏁 {link(w)} — аукцион завершён, {res}. Убрала из списка.")
+            res = (f"♡ победила <b>{html.escape(top.who)}</b> — {html.escape(top.amount)}"
+                   if top else "ставок не было")
+            box["notes"].append(card(T_OVER, f"⋆ {link(w)}", res, "", "убрала из списка"))
             data["watches"].remove(w)
     save_data(data)
     total = 0
@@ -189,37 +191,64 @@ def link(w):
     return f'<a href="{html.escape(w["url"])}">{html.escape(title)}</a>'
 
 
+# Оформление (cute-text): заголовок — курсив латиницей в рамке ୨୧, площадка — ⋆,
+# строки — ♡, остальной текст обычный. Больше никаких символов и эмодзи.
+T_NEW = "𝓷𝓮𝔀 𝓫𝓲𝓭𝓼"
+T_ADDED = "𝓪𝓭𝓭𝓮𝓭"
+T_OOPS = "𝓸𝓸𝓹𝓼"
+T_OVER = "𝓪𝓾𝓬𝓽𝓲𝓸𝓷 𝓸𝓿𝓮𝓻"
+T_BYE = "𝓫𝔂𝓮"
+T_LIST = "𝓶𝔂 𝓵𝓲𝓼𝓽"
+T_HELLO = "𝓫𝓲𝓭 𝓷𝓸𝓽𝓲𝓯𝓲𝓮𝓻"
+T_REMOVED = "𝓻𝓮𝓶𝓸𝓿𝓮𝓭"
+
+BTN_LIST = "♡ мои ссылки"
+BTN_CHECK = "⋆ проверить сейчас"
+BTN_HELP = "୨୧ помощь"
+KEYBOARD = {"keyboard": [[{"text": BTN_LIST}, {"text": BTN_CHECK}], [{"text": BTN_HELP}]],
+            "resize_keyboard": True, "is_persistent": True,
+            "input_field_placeholder": "пришли ссылку ♡"}
+
+
+def card(title, *lines):
+    """Сообщение: шапка «୨୧ заголовок ୨୧», пустая строка, затем строки."""
+    return "\n".join([f"<b>୨୧ {title} ୨୧</b>", "", *lines])
+
+
 def format_digest(items):
     groups = {}
     for w, b, seen_at in items:
         groups.setdefault((w["kind"].startswith("ych"), b.place, b.link.split("#")[0]),
                           []).append((b, seen_at))
-    lines = [f"🔔 <b>Новые ставки</b> · {datetime.now(TZ).strftime('%d.%m, %H:%M')}"]
+    lines = [datetime.now(TZ).strftime("%d.%m, %H:%M")]
     for (is_ych, place, url), rows in groups.items():
-        icon, site = ("🎨", "YCH") if is_ych else ("🦊", "FA")
-        page = url.split("#")[0]
+        site = "YCH" if is_ych else "FA"
         lines.append("")
-        lines.append(f'{icon} <b>{site}</b> · <a href="{html.escape(page)}">{html.escape(place)}</a>')
+        lines.append(f'⋆ <b>{site}</b> · <a href="{html.escape(url)}">{html.escape(place)}</a>')
         rows.sort(key=lambda r: r[0].when or r[1])
         for b, seen_at in rows:
             t = fmt_time(b.when) if b.when else "~" + fmt_time(seen_at)
-            lines.append(f"• <b>{html.escape(b.who)}</b> — {html.escape(b.amount)} · {t}")
-    return "\n".join(lines)
+            lines.append(f"♡ <b>{html.escape(b.who)}</b> — {html.escape(b.amount)} · {t}")
+    return card(T_NEW, *lines)
 
 
-HELP = (
-    "Я слежу за новыми ставками и раз в {m} мин присылаю сводку, если что-то появилось.\n\n"
-    "<b>Что прислать:</b>\n"
-    "• ссылку на аукцион YCH — ych.commishes.com/auction/show/…\n"
-    "• ссылку на автора YCH — ych.commishes.com/user/ник (все его активные аукционы)\n"
-    "• ссылку на работу FA — furaffinity.net/view/…\n"
-    "• ссылку на автора FA — furaffinity.net/user/ник (последние {d} работ)\n\n"
-    "Можно несколько ссылок в одном сообщении. Каждую ссылку отслеживаю {k} дней, "
-    "потом перестаю сама. Сводки приходят тому, кто прислал ссылку.\n\n"
-    "<b>Команды:</b>\n"
-    "/list — что отслеживается (твои ссылки)\n"
-    "/del 2 — убрать пункт 2\n"
-    "/check — проверить прямо сейчас"
+HELP = card(
+    T_HELLO,
+    "Слежу за новыми ставками и раз в {m} мин присылаю сводку, если что-то появилось.",
+    "",
+    "<b>Что прислать</b>",
+    "⋆ аукцион YCH — ych.commishes.com/auction/show/…",
+    "⋆ автора YCH — ych.commishes.com/user/ник",
+    "⋆ работу FA — furaffinity.net/view/…",
+    "⋆ автора FA — furaffinity.net/user/ник (последние {d} работ)",
+    "",
+    "<b>Как это работает</b>",
+    "♡ можно несколько ссылок в одном сообщении",
+    "♡ каждую ссылку отслеживаю {k} дней, потом перестаю сама",
+    "♡ сводки приходят тому, кто прислал ссылку",
+    "♡ на FA ставка — комментарий с числом или sb / ab / auto buy",
+    "",
+    "Кнопки внизу: мои ссылки, проверить сейчас, помощь.",
 )
 
 
@@ -236,13 +265,23 @@ class TG:
             raise RuntimeError(f"Telegram: {d.get('description')}")
         return d["result"]
 
-    def send(self, chat, text):
-        for part in split_message(text):
+    def send(self, chat, text, markup=None):
+        parts = split_message(text)
+        for i, part in enumerate(parts):
+            extra = {"reply_markup": markup} if markup and i == len(parts) - 1 else {}
             try:
                 self.call("sendMessage", chat_id=chat, text=part, parse_mode="HTML",
-                          disable_web_page_preview=True)
+                          disable_web_page_preview=True, **extra)
             except Exception as e:  # не роняем бота из-за одного сообщения
                 print("send error:", e, file=sys.stderr)
+
+    def edit(self, chat, message_id, text, markup=None):
+        try:
+            self.call("editMessageText", chat_id=chat, message_id=message_id, text=text,
+                      parse_mode="HTML", disable_web_page_preview=True,
+                      reply_markup=markup or {"inline_keyboard": []})
+        except Exception as e:
+            print("edit error:", e, file=sys.stderr)
 
 
 def split_message(text, limit=4000):
@@ -260,66 +299,97 @@ def split_message(text, limit=4000):
 URL_RE = re.compile(r"(?:https?://)?(?:www\.|sfw\.)?(?:ych\.commishes\.com|furaffinity\.net)/\S+", re.I)
 
 
+def list_view(data, chat):
+    """-> (текст, кнопки) для списка ссылок чата."""
+    mine = [w for w in data["watches"] if w["chat"] == chat]
+    if not mine:
+        return card(T_LIST, "Пока ничего не отслеживаю — пришли ссылку ♡"), None
+    rows, buttons = [], []
+    for i, w in enumerate(mine, 1):
+        err = " · не открывается" if w.get("error") else ""
+        left = max(1, round(days_left(w)))
+        rows.append(f"♡ {i}. {link(w)} · ещё {left} дн.{err}")
+        buttons.append({"text": f"убрать {i}", "callback_data": f"del:{w['id']}"})
+    kb = [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
+    return card(T_LIST, *rows), {"inline_keyboard": kb}
+
+
+def do_check(tg, data, chat):
+    tg.send(chat, "⋆ проверяю…")
+    if check_all(data, tg, only_chat=chat) == 0:
+        tg.send(chat, "Новых ставок нет ♡")
+
+
 def handle(tg, data, msg):
     chat = str(msg["chat"]["id"])
     text = (msg.get("text") or "").strip()
     cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
-    mine = [w for w in data["watches"] if w["chat"] == chat]
 
-    if cmd in ("/start", "/help"):
-        tg.send(chat, HELP.format(m=INTERVAL // 60, d=6, k=KEEP_DAYS))
-    elif cmd == "/list":
-        if not mine:
-            tg.send(chat, "Пока ничего не отслеживаю. Пришли ссылку.")
-        else:
-            rows = []
-            for i, w in enumerate(mine, 1):
-                err = " ⚠️" if w.get("error") else ""
-                left = max(1, round(days_left(w)))
-                rows.append(f"{i}. {link(w)}{err} · ещё {left} дн.")
-            tg.send(chat, "<b>Отслеживаю:</b>\n" + "\n".join(rows))
-    elif cmd == "/del":
+    if cmd in ("/start", "/help") or text == BTN_HELP:
+        tg.send(chat, HELP.format(m=INTERVAL // 60, d=6, k=KEEP_DAYS), KEYBOARD)
+    elif cmd == "/list" or text == BTN_LIST:
+        tg.send(chat, *list_view(data, chat))
+    elif cmd == "/check" or text == BTN_CHECK:
+        do_check(tg, data, chat)
+    elif cmd == "/del":  # старая команда, на всякий случай
+        mine = [w for w in data["watches"] if w["chat"] == chat]
         nums = sorted({int(x) for x in re.findall(r"\d+", text)})
         removed = [mine[n - 1] for n in nums if 1 <= n <= len(mine)]
         for w in removed:
             data["watches"].remove(w)
         save_data(data)
-        tg.send(chat, ("Убрала: " + ", ".join(link(w) for w in removed)) if removed
-                else "Укажи номер из /list, например: /del 2")
-    elif cmd == "/check":
-        tg.send(chat, "Проверяю…")
-        if check_all(data, tg, only_chat=chat) == 0:
-            tg.send(chat, "Новых ставок нет.")
+        tg.send(chat, card(T_REMOVED, *(f"♡ {link(w)}" for w in removed)) if removed
+                else "Открой «мои ссылки» и нажми «убрать» под нужной.")
     else:
         urls = URL_RE.findall(text)
         if not urls:
-            tg.send(chat, "Пришли ссылку на аукцион YCH или работу/автора FA. /help — подсказка.")
+            tg.send(chat, "Пришли ссылку на аукцион YCH или работу / автора FA ♡", KEYBOARD)
             return
         for u in urls:
-            tg.send(chat, add_watch(data, u, chat))
+            tg.send(chat, add_watch(data, u, chat), KEYBOARD)
+
+
+def handle_button(tg, data, q):
+    """Нажатие кнопки под сообщением («убрать N»)."""
+    msg = q.get("message") or {}
+    chat = str(msg.get("chat", {}).get("id", ""))
+    note = ""
+    if q.get("data", "").startswith("del:"):
+        wid = int(q["data"][4:])
+        w = next((w for w in data["watches"] if w["id"] == wid and w["chat"] == chat), None)
+        if w:
+            data["watches"].remove(w)
+            save_data(data)
+            note = "убрала ♡"
+        tg.edit(chat, msg["message_id"], *list_view(data, chat))
+    try:
+        tg.call("answerCallbackQuery", callback_query_id=q["id"], text=note)
+    except Exception as e:
+        print("callback error:", e, file=sys.stderr)
 
 
 def add_watch(data, raw_url, chat):
     try:
         kind, url, label = classify(raw_url)
     except SourceError as e:
-        return f"❌ {html.escape(raw_url)}\n{html.escape(str(e))}"
+        return card(T_OOPS, html.escape(raw_url), html.escape(str(e)))
     if any(w["url"] == url and w["chat"] == chat for w in data["watches"]):
-        return "Эта ссылка уже отслеживается."
+        return "Эта ссылка уже в списке ♡"
     w = {"id": data["next_id"], "kind": kind, "url": url, "label": label, "place": None,
          "seen": [], "error": None, "chat": chat, "added": time.time()}
     try:
         bids, summary, finished = fetch(w)
     except SourceError as e:
-        return f"❌ Не получилось открыть {html.escape(url)}\n{html.escape(str(e))}"
+        return card(T_OOPS, f"Не получилось открыть {html.escape(url)}", html.escape(str(e)))
     if finished:
-        return f"Аукцион {link(w)} уже завершён, не добавляю."
+        return card(T_OVER, f"⋆ {link(w)}", "уже завершён — не добавляю")
     w["seen"] = [b.key for b in bids]  # уже существующие ставки не присылаем
     data["watches"].append(w)
     data["next_id"] += 1
     save_data(data)
-    return (f"✅ Добавила: {link(w)}\n{html.escape(summary)}\n"
-            f"Слежу {KEEP_DAYS} дн., до {fmt_time(datetime.now(timezone.utc) + timedelta(days=KEEP_DAYS), full=True)}.")
+    until = fmt_time(datetime.now(timezone.utc) + timedelta(days=KEEP_DAYS), full=True)
+    return card(T_ADDED, f"⋆ {link(w)}", f"♡ {html.escape(summary)}",
+                f"♡ слежу {KEEP_DAYS} дн., до {until}")
 
 
 def main():
@@ -330,16 +400,22 @@ def main():
     data = load_data()
     me = tg.call("getMe")
     tg.call("deleteWebhook")  # если у токена был вебхук, getUpdates без этого не работает
+    tg.call("setMyCommands", commands=[  # меню слева от поля ввода
+        {"command": "list", "description": "мои ссылки"},
+        {"command": "check", "description": "проверить сейчас"},
+        {"command": "help", "description": "помощь"}])
     print(f"Бот @{me['username']} запущен. Проверка раз в {INTERVAL // 60} мин.")
     next_check = time.time() + 10
     while True:
         try:
             ups = tg.call("getUpdates", offset=data["offset"], timeout=25,
-                          allowed_updates=["message"])
+                          allowed_updates=["message", "callback_query"])
             for u in ups:
                 data["offset"] = u["update_id"] + 1
                 if "message" in u:
                     handle(tg, data, u["message"])
+                elif "callback_query" in u:
+                    handle_button(tg, data, u["callback_query"])
             save_data(data)
             if time.time() >= next_check:
                 if data["watches"]:

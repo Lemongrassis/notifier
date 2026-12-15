@@ -1,7 +1,12 @@
 """Чтение ставок с YCH.Commishes и FurAffinity. Только чтение, ничего не публикует."""
+import os
 import re
+import shutil
+import subprocess
+import sys
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
@@ -130,16 +135,12 @@ def _num(x):
 
 # ---------------------------------------------------------------- FurAffinity
 
-BID_WORDS = re.compile(
-    r"\b(sb|ab|mi|bid|bids|bidding|outbid|autobuy|auto buy|offer|ставк\w*|ставлю|перебиваю)\b",
-    re.I)
-MONEY = re.compile(r"([$€£₽]\s?\d+[\d.,]*|\d+[\d.,]*\s?(\$|usd|eur|€|£|₽|руб\w*|dollars?))", re.I)
-ONLY_NUMBER = re.compile(r"^\s*\$?\s?\d{1,5}([.,]\d{1,2})?\s*\$?\s*$")
+# Ставка на FA = в комментарии есть любое число или слова sb / ab / auto buy.
+BID_WORDS = re.compile(r"(?<![a-z])(sb|ab|auto[\s-]*buy)(?![a-z])", re.I)
 
 
 def looks_like_bid(text):
-    t = text.strip()
-    return bool(BID_WORDS.search(t) or MONEY.search(t) or ONLY_NUMBER.match(t))
+    return bool(re.search(r"\d", text) or BID_WORDS.search(text))
 
 
 def _is_challenge(html):
@@ -161,14 +162,45 @@ class FA:
         self.headless = headless
         self._pw = None
         self._ctx = None
+        self._xvfb = None
+
+    def _display(self):
+        """На сервере без монитора поднимает виртуальный экран Xvfb для окна браузера.
+        -> True, если окно рисовать есть где."""
+        if sys.platform != "linux" or os.environ.get("DISPLAY"):
+            return True
+        if self._xvfb and self._xvfb.poll() is None:
+            return True
+        if not shutil.which("Xvfb"):
+            return False
+        r, w = os.pipe()
+        self._xvfb = subprocess.Popen(
+            ["Xvfb", "-displayfd", str(w), "-screen", "0", "1366x768x24", "-nolisten", "tcp"],
+            pass_fds=(w,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.close(w)
+        with os.fdopen(r) as f:
+            num = f.readline().strip()  # Xvfb пишет сюда номер экрана, когда готов
+        if not num.isdigit():
+            self._xvfb.kill()
+            self._xvfb = None
+            return False
+        os.environ["DISPLAY"] = f":{num}"
+        print(f"FA: виртуальный экран :{num} запущен", flush=True)
+        return True
 
     def _browser(self):
         if self._ctx is None:
             from patchright.sync_api import sync_playwright
+            headless = self.headless or not self._display()
+            # после перезапуска контейнера профиль может остаться «занятым» — снимаем замки
+            for lock in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+                p = Path(self.profile_dir) / lock
+                if p.is_symlink() or p.exists():
+                    p.unlink(missing_ok=True)
             self._pw = sync_playwright().start()
             try:
                 self._ctx = self._pw.chromium.launch_persistent_context(
-                    self.profile_dir, channel="chromium", headless=self.headless,
+                    self.profile_dir, channel="chromium", headless=headless,
                     no_viewport=True)
             except Exception:
                 self._pw.stop()
@@ -232,9 +264,12 @@ class FA:
         sid = url.rstrip("/").split("/")[-1]
         title = _text(soup.select_one(".submission-title h2, .submission-title p, "
                                       "div.classic-submission-title h2")) or f"работа {sid}"
-        artist = _text(soup.select_one(".submission-id-sub-container a[href^='/user/'] strong, "
-                                       ".submission-id-sub-container .c-usernameBlock__displayName, "
-                                       "div.classic-submission-title a[href^='/user/']"))
+        head = soup.select_one(".submission-description-artist, .submission-id-sub-container, "
+                               "div.classic-submission-title")
+        artist_login = _login(head.select_one("a[href^='/user/']")) if head else ""
+        artist = (_text(head.select_one(".c-usernameBlockSimple__displayName, "
+                                        ".c-usernameBlock__displayName, a[href^='/user/'] strong"))
+                  if head else "") or artist_login
         place = f"«{title}» ({artist})" if artist else f"«{title}»"
 
         bids = []
@@ -245,12 +280,16 @@ class FA:
             if box is None:
                 continue
             total += 1
-            text_el = box.select_one(".comment_text, .message-text, comment-user-text")
-            text = _text(text_el)
+            login, who = _comment_user(box)
+            if artist_login and login == artist_login:
+                continue  # ответы автора работы не считаем
+            text = _text(box.select_one(".comment_text, .message-text, comment-user-text"))
             if not text or not looks_like_bid(text):
                 continue
-            who = _comment_user(box)
-            when = None  # время FA зависит от пояса аккаунта, берём момент обнаружения
+            when = None
+            stamp = box.get("data-timestamp") or ""
+            if stamp.isdigit():
+                when = datetime.fromtimestamp(int(stamp), timezone.utc)
             snippet = text if len(text) <= 120 else text[:117] + "…"
             bids.append(Bid(f"fa:{sid}:{cid}", who, f"«{snippet}»", when, place,
                             f"https://www.furaffinity.net/view/{sid}/#cid:{cid}"))
@@ -284,11 +323,19 @@ def _comment_box(anchor):
     return None
 
 
+def _login(a):
+    """Логин из ссылки /user/<login>/."""
+    m = re.match(r"/user/([^/?#]+)", (a.get("href") or "") if a else "")
+    return m.group(1).lower() if m else ""
+
+
 def _comment_user(box):
-    for sel in (".comment_username", "comment-username .js-displayName", "comment-username",
-                ".c-usernameBlock__displayName", ".replyto-name", "a.inline[href^='/user/']",
-                "a[href^='/user/']"):
+    """-> (логин, отображаемое имя) автора комментария."""
+    login = _login(box.select_one("comment-username a[href^='/user/'], .comment_username a, "
+                                  "a[href^='/user/']"))
+    for sel in ("comment-username .js-displayName", ".c-usernameBlock__displayName",
+                ".comment_username", "comment-username"):
         t = _text(box.select_one(sel))
         if t:
-            return t.lstrip("@~")
-    return "кто-то"
+            return login, t.lstrip("@~")
+    return login, login or "кто-то"

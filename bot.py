@@ -34,7 +34,8 @@ def load_env():
 
 
 load_env()
-TOKEN = os.environ.get("BOT_TOKEN", "")
+TOKEN = (os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN")
+         or os.environ.get("API_TOKEN") or "")
 OWNER_ID = os.environ.get("OWNER_ID", "")
 INTERVAL = int(os.environ.get("CHECK_MINUTES", "5")) * 60
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Europe/Moscow"))
@@ -299,9 +300,11 @@ def add_watch(data, raw_url):
 def main():
     if not TOKEN:
         sys.exit("Не задан BOT_TOKEN (см. .env.example).")
+    print("Запускаюсь…", flush=True)
     tg = TG(TOKEN)
     data = load_data()
     me = tg.call("getMe")
+    tg.call("deleteWebhook")  # если у токена был вебхук, getUpdates без этого не работает
     print(f"Бот @{me['username']} запущен. Проверка раз в {INTERVAL // 60} мин.")
     next_check = time.time() + 10
     while True:

@@ -6,6 +6,8 @@
 import atexit
 import html
 import json
+import queue
+import threading
 import os
 import re
 import sys
@@ -42,6 +44,11 @@ TZ = ZoneInfo(os.environ.get("TIMEZONE", "Europe/Moscow"))
 DATA_FILE = Path(os.environ.get("DATA_FILE", HERE / "data.json"))
 SEEN_LIMIT = 5000
 
+# Долгая работа (открыть сайты) идёт в отдельном потоке по очереди, чтобы бот
+# сразу отвечал на сообщения. LOCK охраняет общие данные.
+LOCK = threading.RLock()
+JOBS = queue.Queue()
+
 ych = YCH()
 fa = FA(os.environ.get("FA_COOKIE_A", ""), os.environ.get("FA_COOKIE_B", ""),
         profile_dir=os.environ.get("FA_PROFILE_DIR", HERE / ".fa-profile"),
@@ -66,6 +73,11 @@ def load_data():
 
 
 def save_data(d):
+    with LOCK:
+        _save(d)
+
+
+def _save(d):
     DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = DATA_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -119,7 +131,21 @@ def check_all(data, tg, only_chat=None):
     only_chat — проверить только ссылки этого чата. -> число новых ставок"""
     out = {}     # chat -> {"new": [(watch, bid, first_seen)], "notes": [текст]}
     cache = {}   # одна ссылка у нескольких людей — открываем её один раз
+    with LOCK:
+        todo = [dict(w) for w in data["watches"]
+                if (not only_chat or w["chat"] == only_chat) and days_left(w) > 0]
+    for wc in todo:  # сайты открываем без блокировки — это долго
+        if wc["url"] not in cache:
+            try:
+                cache[wc["url"]] = (fetch(wc), wc["place"])
+            except SourceError as e:
+                cache[wc["url"]] = e
     now = datetime.now(timezone.utc)
+    with LOCK:
+        return _apply(data, tg, only_chat, out, cache, now)
+
+
+def _apply(data, tg, only_chat, out, cache, now):
     for w in list(data["watches"]):
         if only_chat and w["chat"] != only_chat:
             continue
@@ -129,11 +155,8 @@ def check_all(data, tg, only_chat=None):
                                      f"прошло {KEEP_DAYS} дн. — больше не слежу"))
             data["watches"].remove(w)
             continue
-        if w["url"] not in cache:
-            try:
-                cache[w["url"]] = (fetch(w), w["place"])
-            except SourceError as e:
-                cache[w["url"]] = e
+        if w["url"] not in cache:  # ссылку добавили, пока шла проверка
+            continue
         res = cache[w["url"]]
         if isinstance(res, SourceError):
             if w.get("error") != str(res):
@@ -158,7 +181,7 @@ def check_all(data, tg, only_chat=None):
                    if top else "ставок не было")
             box["notes"].append(card(T_OVER, f"⋆ {link(w)}", res, "", "убрала из списка"))
             data["watches"].remove(w)
-    save_data(data)
+    _save(data)
     total = 0
     for chat, box in out.items():
         if box["new"]:
@@ -315,7 +338,6 @@ def list_view(data, chat):
 
 
 def do_check(tg, data, chat):
-    tg.send(chat, "⋆ проверяю…")
     if check_all(data, tg, only_chat=chat) == 0:
         tg.send(chat, "Новых ставок нет ♡")
 
@@ -330,14 +352,17 @@ def handle(tg, data, msg):
     elif cmd == "/list" or text == BTN_LIST:
         tg.send(chat, *list_view(data, chat))
     elif cmd == "/check" or text == BTN_CHECK:
-        do_check(tg, data, chat)
+        tg.send(chat, "⋆ проверяю, это может занять пару минут…")
+        JOBS.put(lambda: do_check(tg, data, chat))
     elif cmd == "/del":  # старая команда, на всякий случай
         mine = [w for w in data["watches"] if w["chat"] == chat]
         nums = sorted({int(x) for x in re.findall(r"\d+", text)})
         removed = [mine[n - 1] for n in nums if 1 <= n <= len(mine)]
-        for w in removed:
-            data["watches"].remove(w)
-        save_data(data)
+        with LOCK:
+            for w in removed:
+                if w in data["watches"]:
+                    data["watches"].remove(w)
+            _save(data)
         tg.send(chat, card(T_REMOVED, *(f"♡ {link(w)}" for w in removed)) if removed
                 else "Открой «мои ссылки» и нажми «убрать» под нужной.")
     else:
@@ -345,8 +370,9 @@ def handle(tg, data, msg):
         if not urls:
             tg.send(chat, "Пришли ссылку на аукцион YCH или работу / автора FA ♡", KEYBOARD)
             return
+        tg.send(chat, "⋆ открываю ссылку, это может занять пару минут…")
         for u in urls:
-            tg.send(chat, add_watch(data, u, chat), KEYBOARD)
+            JOBS.put(lambda u=u: tg.send(chat, add_watch(data, u, chat), KEYBOARD))
 
 
 def handle_button(tg, data, q):
@@ -358,8 +384,10 @@ def handle_button(tg, data, q):
         wid = int(q["data"][4:])
         w = next((w for w in data["watches"] if w["id"] == wid and w["chat"] == chat), None)
         if w:
-            data["watches"].remove(w)
-            save_data(data)
+            with LOCK:
+                if w in data["watches"]:
+                    data["watches"].remove(w)
+                _save(data)
             note = "убрала ♡"
         tg.edit(chat, msg["message_id"], *list_view(data, chat))
     try:
@@ -375,7 +403,7 @@ def add_watch(data, raw_url, chat):
         return card(T_OOPS, html.escape(raw_url), html.escape(str(e)))
     if any(w["url"] == url and w["chat"] == chat for w in data["watches"]):
         return "Эта ссылка уже в списке ♡"
-    w = {"id": data["next_id"], "kind": kind, "url": url, "label": label, "place": None,
+    w = {"id": 0, "kind": kind, "url": url, "label": label, "place": None,
          "seen": [], "error": None, "chat": chat, "added": time.time()}
     try:
         bids, summary, finished = fetch(w)
@@ -384,12 +412,25 @@ def add_watch(data, raw_url, chat):
     if finished:
         return card(T_OVER, f"⋆ {link(w)}", "уже завершён — не добавляю")
     w["seen"] = [b.key for b in bids]  # уже существующие ставки не присылаем
-    data["watches"].append(w)
-    data["next_id"] += 1
-    save_data(data)
+    with LOCK:
+        if any(x["url"] == url and x["chat"] == chat for x in data["watches"]):
+            return "Эта ссылка уже в списке ♡"
+        w["id"] = data["next_id"]
+        data["watches"].append(w)
+        data["next_id"] += 1
+        _save(data)
     until = fmt_time(datetime.now(timezone.utc) + timedelta(days=KEEP_DAYS), full=True)
     return card(T_ADDED, f"⋆ {link(w)}", f"♡ {html.escape(summary)}",
                 f"♡ слежу {KEEP_DAYS} дн., до {until}")
+
+
+def worker():
+    while True:
+        job = JOBS.get()
+        try:
+            job()
+        except Exception as e:
+            print("ошибка задачи:", repr(e), file=sys.stderr, flush=True)
 
 
 def main():
@@ -405,7 +446,16 @@ def main():
         {"command": "check", "description": "проверить сейчас"},
         {"command": "help", "description": "помощь"}])
     print(f"Бот @{me['username']} запущен. Проверка раз в {INTERVAL // 60} мин.")
+    threading.Thread(target=worker, daemon=True).start()
     next_check = time.time() + 10
+    checking = threading.Event()  # чтобы проверки не копились в очереди
+
+    def periodic():
+        try:
+            check_all(data, tg)
+        finally:
+            checking.clear()
+
     while True:
         try:
             ups = tg.call("getUpdates", offset=data["offset"], timeout=25,
@@ -418,8 +468,9 @@ def main():
                     handle_button(tg, data, u["callback_query"])
             save_data(data)
             if time.time() >= next_check:
-                if data["watches"]:
-                    check_all(data, tg)
+                if data["watches"] and not checking.is_set():
+                    checking.set()
+                    JOBS.put(periodic)
                 next_check = time.time() + INTERVAL
         except KeyboardInterrupt:
             break

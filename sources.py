@@ -163,6 +163,7 @@ class FA:
         self._pw = None
         self._ctx = None
         self._xvfb = None
+        self._blocked_until = 0  # после неудачи с Cloudflare какое-то время не пробуем
 
     def _display(self):
         """На сервере без монитора поднимает виртуальный экран Xvfb для окна браузера.
@@ -248,6 +249,8 @@ class FA:
             page.close()
 
     def _page(self, url):
+        if time.time() < self._blocked_until:
+            raise SourceError("FA не пускает бота (защита Cloudflare не пройдена).")
         try:
             status, html = self._load(url)
         except Exception as e:
@@ -255,6 +258,7 @@ class FA:
             raise SourceError(f"FA не открылась в браузере ({type(e).__name__}).")
         time.sleep(PAUSE)
         if _is_challenge(html):
+            self._blocked_until = time.time() + 600
             raise SourceError("FA не пускает бота (защита Cloudflare не пройдена).")
         if status != 200:
             raise SourceError(f"FA ответил ошибкой {status}.")

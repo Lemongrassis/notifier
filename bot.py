@@ -10,10 +10,13 @@ import queue
 import threading
 import os
 import re
+import secrets
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
 import requests
@@ -43,6 +46,9 @@ KEEP_DAYS = int(os.environ.get("KEEP_DAYS", "7"))  # сколько дней с�
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Europe/Moscow"))
 DATA_FILE = Path(os.environ.get("DATA_FILE", HERE / "data.json"))
 SEEN_LIMIT = 5000
+# адрес бота в интернете (на bothost — домен бота) и порт веб-страницы проверки FA
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
+PORT = int(os.environ.get("PORT", "8080"))
 
 # Долгая работа (открыть сайты) идёт в отдельном потоке по очереди, чтобы бот
 # сразу отвечал на сообщения. LOCK охраняет общие данные.
@@ -160,7 +166,7 @@ def _apply(data, tg, only_chat, out, cache, now):
         res = cache[w["url"]]
         if isinstance(res, SourceError):
             if w.get("error") != str(res):
-                box["notes"].append(card(T_OOPS, f"⋆ {link(w)}", html.escape(str(res))))
+                box["notes"].append(error_note(f"⋆ {link(w)}", res))
                 w["error"] = str(res)
             continue
         (bids, _, finished), w["place"] = res
@@ -188,7 +194,7 @@ def _apply(data, tg, only_chat, out, cache, now):
             tg.send(chat, format_digest(box["new"]))
             total += len(box["new"])
         for n in box["notes"]:
-            tg.send(chat, n)
+            tg.send(chat, *(n if isinstance(n, tuple) else (n,)))
     return total
 
 
@@ -236,6 +242,16 @@ KEYBOARD = {"keyboard": [[{"text": BTN_LIST}, {"text": BTN_CHECK}], [{"text": BT
 def card(title, *lines):
     """Сообщение: шапка «୨୧ заголовок ୨୧», пустая строка, затем строки."""
     return "\n".join([f"<b>୨୧ {title} ୨୧</b>", "", *lines])
+
+
+def error_note(head, err):
+    """Сообщение об ошибке; если FA просит пройти проверку — с кнопкой на страницу проверки."""
+    if "Cloudflare" in str(err) and PUBLIC_URL:
+        return (card(T_OOPS, head,
+                     "FA просит подтвердить, что ты человек.",
+                     "♡ нажми кнопку, на странице поставь галочку — дальше бот справится сам"),
+                {"inline_keyboard": [[{"text": "пройти проверку FA", "url": verify_link()}]]})
+    return card(T_OOPS, head, html.escape(str(err)))
 
 
 def format_digest(items):
@@ -340,6 +356,11 @@ def list_view(data, chat):
 def do_check(tg, data, chat):
     if check_all(data, tg, only_chat=chat) == 0:
         tg.send(chat, "Новых ставок нет ♡")
+    with LOCK:
+        blocked = [w for w in data["watches"]
+                   if w["chat"] == chat and "Cloudflare" in (w.get("error") or "")]
+    if blocked:  # напоминаем про проверку, даже если об ошибке уже писали
+        tg.send(chat, *error_note(f"⋆ {link(blocked[0])}", blocked[0]["error"]))
 
 
 def handle(tg, data, msg):
@@ -372,7 +393,7 @@ def handle(tg, data, msg):
             return
         tg.send(chat, "⋆ открываю ссылку, это может занять пару минут…")
         for u in urls:
-            JOBS.put(lambda u=u: tg.send(chat, add_watch(data, u, chat), KEYBOARD))
+            JOBS.put(lambda u=u: tg.send(chat, *as_msg(add_watch(data, u, chat))))
 
 
 def handle_button(tg, data, q):
@@ -396,6 +417,11 @@ def handle_button(tg, data, q):
         print("callback error:", e, file=sys.stderr)
 
 
+def as_msg(res):
+    """Текст или (текст, кнопки) -> аргументы для tg.send."""
+    return res if isinstance(res, tuple) and res[1] else ((res[0] if isinstance(res, tuple) else res), KEYBOARD)
+
+
 def add_watch(data, raw_url, chat):
     try:
         kind, url, label = classify(raw_url)
@@ -408,7 +434,7 @@ def add_watch(data, raw_url, chat):
     try:
         bids, summary, finished = fetch(w)
     except SourceError as e:
-        return card(T_OOPS, f"Не получилось открыть {html.escape(url)}", html.escape(str(e)))
+        return error_note(f"Не получилось открыть {html.escape(url)}", e)
     if finished:
         return card(T_OVER, f"⋆ {link(w)}", "уже завершён — не добавляю")
     w["seen"] = [b.key for b in bids]  # уже существующие ставки не присылаем
@@ -422,6 +448,124 @@ def add_watch(data, raw_url, chat):
     until = fmt_time(datetime.now(timezone.utc) + timedelta(days=KEEP_DAYS), full=True)
     return card(T_ADDED, f"⋆ {link(w)}", f"♡ {html.escape(summary)}",
                 f"♡ слежу {KEEP_DAYS} дн., до {until}")
+
+
+# ---------------------------------------------------------------- проверка FA руками
+# Cloudflare иногда просит у браузера бота поставить галочку «я человек». Бот открывает
+# страницу, где видно экран его браузера: человек сам нажимает галочку, бот только
+# передаёт клик. После этого FA какое-то время пускает браузер без вопросов.
+
+def _verify_key():
+    """Секрет в ссылке: страница открывается только по ней. Хранится в папке данных,
+    чтобы ссылки из старых сообщений работали и после перезапуска."""
+    f = DATA_FILE.parent / "verify.key"
+    try:
+        return f.read_text().strip()
+    except OSError:
+        key = secrets.token_urlsafe(18)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(key)
+        return key
+
+
+class Verify:
+    key = _verify_key()
+    commands = queue.Queue()
+    active = threading.Event()
+    passed_at = 0.0
+
+
+def verify_link():
+    return f"{PUBLIC_URL}/verify?k={Verify.key}"
+
+
+def verify_session():
+    while not Verify.commands.empty():
+        Verify.commands.get_nowait()
+    try:
+        if fa.human_check("https://www.furaffinity.net/", Verify.commands, time.time() + 600):
+            Verify.passed_at = time.time()
+            print("FA: проверку прошли вручную", flush=True)
+    finally:
+        Verify.active.clear()
+
+
+VERIFY_PAGE = """<!doctype html><html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>проверка FA</title>
+<style>body{font-family:system-ui,sans-serif;margin:0;padding:16px;background:#fff7fa;color:#3a2a33}
+h1{font-size:20px;font-weight:600;margin:0 0 6px}p{margin:4px 0 12px;font-size:15px}
+img{max-width:100%;border:1px solid #e8cfd9;border-radius:8px;cursor:pointer;background:#fff}
+#done{display:none;padding:12px;background:#e9f7ee;border-radius:8px;margin-bottom:12px}</style>
+<h1>୨୧ проверка FA ୨୧</h1>
+<p>Это экран браузера бота. Нажми галочку «Verify you are human» прямо на картинке.
+Картинка обновляется сама.</p>
+<div id="done">Готово ♡ FA пустил бота, страницу можно закрыть.</div>
+<img id="s" alt="загружаю экран…">
+<script>
+const k=new URLSearchParams(location.search).get('k'), s=document.getElementById('s');
+const load=()=>{s.src='/shot?k='+k+'&t='+Date.now()};
+s.onload=()=>setTimeout(load,700); s.onerror=()=>setTimeout(load,1500); load();
+s.onclick=e=>{const r=s.getBoundingClientRect();
+ const x=Math.round((e.clientX-r.left)*s.naturalWidth/r.width),
+       y=Math.round((e.clientY-r.top)*s.naturalHeight/r.height);
+ fetch('/click?k='+k+'&x='+x+'&y='+y)};
+setInterval(async()=>{try{const j=await(await fetch('/status?k='+k)).json();
+ if(j.passed)document.getElementById('done').style.display='block'}catch(e){}},2000);
+</script></html>"""
+
+
+class Web(BaseHTTPRequestHandler):
+    def log_message(self, *a):  # не засоряем логи
+        pass
+
+    def _send(self, code, body=b"", ctype="text/plain; charset=utf-8"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _ask(self, kind, arg=None, wait=8):
+        reply = queue.Queue()
+        Verify.commands.put((kind, arg, reply))
+        try:
+            return reply.get(timeout=wait)
+        except queue.Empty:
+            return None
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        if u.path == "/health":
+            return self._send(200, b"ok")
+        if not secrets.compare_digest(q.get("k", ""), Verify.key):
+            return self._send(404, b"not found")
+        recently = time.time() - Verify.passed_at < 600
+        if u.path == "/verify":
+            if not Verify.active.is_set() and not recently:
+                Verify.active.set()
+                JOBS.put(verify_session)
+            return self._send(200, VERIFY_PAGE.encode(), "text/html; charset=utf-8")
+        if u.path == "/status":
+            body = json.dumps({"active": Verify.active.is_set(), "passed": recently})
+            return self._send(200, body.encode(), "application/json")
+        if u.path == "/shot" and Verify.active.is_set():
+            img = self._ask("shot")
+            return self._send(200, img, "image/jpeg") if img else self._send(503)
+        if u.path == "/click" and Verify.active.is_set():
+            try:
+                self._ask("click", (int(q["x"]), int(q["y"])), wait=5)
+            except (KeyError, ValueError):
+                return self._send(400)
+            return self._send(200, b"ok")
+        return self._send(503, b"busy")
+
+
+def start_web():
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Web)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    print(f"Страница проверки FA: {PUBLIC_URL or '(PUBLIC_URL не задан)'} порт {PORT}", flush=True)
 
 
 def worker():
@@ -447,6 +591,10 @@ def main():
         {"command": "help", "description": "помощь"}])
     print(f"Бот @{me['username']} запущен. Проверка раз в {INTERVAL // 60} мин.")
     threading.Thread(target=worker, daemon=True).start()
+    try:
+        start_web()
+    except OSError as e:
+        print("веб-страница проверки не запустилась:", e, file=sys.stderr, flush=True)
     next_check = time.time() + 10
     checking = threading.Event()  # чтобы проверки не копились в очереди
 

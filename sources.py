@@ -1,5 +1,6 @@
 """Чтение ставок с YCH.Commishes и FurAffinity. Только чтение, ничего не публикует."""
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -245,6 +246,37 @@ class FA:
                 except Exception as e:
                     print("FA: снимок не сохранился:", e, flush=True)
             return status, html
+        finally:
+            page.close()
+
+    def human_check(self, url, commands, deadline):
+        """Даёт человеку самому пройти проверку Cloudflare в браузере бота.
+        Команды из очереди: ("shot", None, ответ) — снимок экрана, ("click", (x, y), ответ).
+        -> True, когда FA пустил."""
+        page = self._browser().new_page()
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            while time.time() < deadline:
+                try:
+                    kind, arg, reply = commands.get(timeout=0.5)
+                    try:
+                        if kind == "shot":
+                            reply.put(page.screenshot(type="jpeg", quality=70))
+                        elif kind == "click":
+                            page.mouse.click(*arg)
+                            reply.put(True)
+                    except Exception:
+                        reply.put(None)
+                except queue.Empty:
+                    pass
+                try:
+                    html = page.content()
+                except Exception:  # страница перезагружается после проверки
+                    continue
+                if html and not _is_challenge(html):
+                    self._blocked_until = 0
+                    return True
+            return False
         finally:
             page.close()
 

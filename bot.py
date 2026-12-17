@@ -7,6 +7,7 @@ import atexit
 import html
 import json
 import queue
+import random
 import threading
 import os
 import re
@@ -42,6 +43,7 @@ load_env()
 TOKEN = (os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN")
          or os.environ.get("API_TOKEN") or "")
 INTERVAL = int(os.environ.get("CHECK_MINUTES", "5")) * 60
+ERROR_AFTER = int(os.environ.get("ERROR_AFTER_MINUTES", "30")) * 60  # столько молчим об ошибке
 KEEP_DAYS = int(os.environ.get("KEEP_DAYS", "7"))  # сколько дней следить за ссылкой
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Europe/Moscow"))
 DATA_FILE = Path(os.environ.get("DATA_FILE", HERE / "data.json"))
@@ -73,6 +75,8 @@ def load_data():
     for w in d["watches"]:
         w.setdefault("chat", d.get("owner"))
         w.setdefault("added", time.time())
+        if w.get("error") and "fail_since" not in w:  # раньше об ошибке писали сразу
+            w.update(fail_since=time.time(), fail_last=time.time(), error_told=True)
     d["watches"] = [w for w in d["watches"] if w.get("chat")]
     d.pop("owner", None)
     return d
@@ -132,10 +136,39 @@ def days_left(w):
     return KEEP_DAYS - (time.time() - w["added"]) / 86400
 
 
+def next_delay():
+    """Пауза до следующей проверки: около INTERVAL, но каждый раз немного разная."""
+    return INTERVAL * random.uniform(0.8, 1.2)
+
+
+def note_failure(w, err, now):
+    """Запоминает неудачную проверку. -> True, если пора написать человеку:
+    ссылка не открывается уже ERROR_AFTER подряд и об этом ещё не писали."""
+    # долгий перерыв между попытками (бот или компьютер был выключен) — считаем заново
+    if not w.get("fail_since") or now - w.get("fail_last", 0) > INTERVAL * 1.2 + ERROR_AFTER:
+        w["fail_since"] = now
+    w["fail_last"] = now
+    w["error"] = str(err)
+    if w.get("error_told") or now - w["fail_since"] < ERROR_AFTER:
+        return False
+    w["error_told"] = True
+    return True
+
+
+def note_success(w):
+    """Ссылка открылась. -> True, если о сбое писали и надо сказать, что всё починилось."""
+    told = bool(w.get("error_told"))
+    w["error"] = None
+    for k in ("fail_since", "fail_last", "error_told"):
+        w.pop(k, None)
+    return told
+
+
 def check_all(data, tg, only_chat=None):
     """Проверяет ссылки и каждому присылает сводку по его ссылкам.
     only_chat — проверить только ссылки этого чата. -> число новых ставок"""
-    out = {}     # chat -> {"new": [(watch, bid, first_seen)], "notes": [текст]}
+    out = {}     # chat -> {"new": [(watch, bid, first_seen)], "notes": [текст],
+                 #          "failed": {ошибка: [watch]}, "fixed": [watch]}
     cache = {}   # одна ссылка у нескольких людей — открываем её один раз
     with LOCK:
         todo = [dict(w) for w in data["watches"]
@@ -155,7 +188,7 @@ def _apply(data, tg, only_chat, out, cache, now):
     for w in list(data["watches"]):
         if only_chat and w["chat"] != only_chat:
             continue
-        box = out.setdefault(w["chat"], {"new": [], "notes": []})
+        box = out.setdefault(w["chat"], {"new": [], "notes": [], "failed": {}, "fixed": []})
         if days_left(w) <= 0:
             box["notes"].append(card(T_BYE, f"⋆ {link(w)}",
                                      f"прошло {KEEP_DAYS} дн. — больше не слежу"))
@@ -165,14 +198,12 @@ def _apply(data, tg, only_chat, out, cache, now):
             continue
         res = cache[w["url"]]
         if isinstance(res, SourceError):
-            if w.get("error") != str(res):
-                box["notes"].append(error_note(f"⋆ {link(w)}", res))
-                w["error"] = str(res)
+            if note_failure(w, res, now.timestamp()):
+                box["failed"].setdefault(str(res), []).append(w)
             continue
         (bids, _, finished), w["place"] = res
-        if w.get("error"):
-            box["notes"].append(f"♡ {link(w)} снова проверяется")
-            w["error"] = None
+        if note_success(w):
+            box["fixed"].append(w)
         seen_list = w.get("seen", [])
         seen = set(seen_list)
         for b in bids:
@@ -193,6 +224,13 @@ def _apply(data, tg, only_chat, out, cache, now):
         if box["new"]:
             tg.send(chat, format_digest(box["new"]))
             total += len(box["new"])
+        # один сбой сайта — одно сообщение, сколько бы ссылок он ни задел
+        for err, ws in box["failed"].items():
+            head = "\n".join(f"⋆ {link(w)}" for w in ws)
+            box["notes"].append(error_note(
+                f"{head}\nне открывается уже {ERROR_AFTER // 60} мин, продолжаю пробовать", err))
+        if box["fixed"]:
+            box["notes"].append("\n".join(f"♡ {link(w)} снова проверяется" for w in box["fixed"]))
         for n in box["notes"]:
             tg.send(chat, *(n if isinstance(n, tuple) else (n,)))
     return total
@@ -354,7 +392,12 @@ def list_view(data, chat):
 
 
 def do_check(tg, data, chat):
-    if check_all(data, tg, only_chat=chat) == 0:
+    new = check_all(data, tg, only_chat=chat)
+    with LOCK:
+        failed = any(w["chat"] == chat and w.get("error") for w in data["watches"])
+    if failed:  # человек сам попросил проверить — не делаем вид, что всё посмотрели
+        tg.send(chat, "Не все ссылки сейчас открылись, попробую ещё раз сама ♡")
+    elif new == 0:
         tg.send(chat, "Новых ставок нет ♡")
     with LOCK:
         blocked = [w for w in data["watches"]
@@ -619,7 +662,7 @@ def main():
                 if data["watches"] and not checking.is_set():
                     checking.set()
                     JOBS.put(periodic)
-                next_check = time.time() + INTERVAL
+                next_check = time.time() + next_delay()
         except KeyboardInterrupt:
             break
         except Exception as e:
